@@ -258,7 +258,7 @@ impl SettingsWindow {
                         ui.add(egui::Slider::new(&mut self.poll_interval, 1..=60).suffix(" sec"));
                     });
                     ui.add_space(4.0);
-                    ui.checkbox(&mut self.start_with_windows, "Result Start with Windows");
+                    ui.checkbox(&mut self.start_with_windows, "Start with Windows");
                 });
 
             ui.add_space(20.0);

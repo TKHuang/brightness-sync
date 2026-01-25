@@ -93,6 +93,7 @@ fn main() -> Result<()> {
 
     let mut window_visible = false;
     let mut raw_input = egui::RawInput::default();
+    let mut cursor_pos = egui::Pos2::ZERO; // Track cursor position for click events
 
     // Run event loop
     event_loop.run(move |event, _, control_flow| {
@@ -136,7 +137,7 @@ fn main() -> Result<()> {
             Event::WindowEvent { event, .. } => {
                 // Convert tao events to egui events (scale for HiDPI)
                 let scale = window.scale_factor() as f32;
-                if let Some(egui_event) = convert_window_event(&event, &window, scale) {
+                if let Some(egui_event) = convert_window_event(&event, &mut cursor_pos, scale) {
                     raw_input.events.push(egui_event);
                     window.request_redraw();
                 }
@@ -279,22 +280,24 @@ fn create_gl_context(
 }
 
 /// Convert tao window events to egui events
-fn convert_window_event(event: &WindowEvent, window: &tao::window::Window, scale: f32) -> Option<egui::Event> {
+fn convert_window_event(event: &WindowEvent, cursor_pos: &mut egui::Pos2, scale: f32) -> Option<egui::Event> {
     use tao::event::{ElementState, MouseButton as TaoMouseButton};
 
     match event {
         WindowEvent::CursorMoved { position, .. } => {
-            // Convert physical pixels to logical pixels
-            Some(egui::Event::PointerMoved(egui::pos2(
+            // Convert physical pixels to logical pixels and track position
+            *cursor_pos = egui::pos2(
                 position.x as f32 / scale,
                 position.y as f32 / scale,
-            )))
+            );
+            Some(egui::Event::PointerMoved(*cursor_pos))
+        }
+        WindowEvent::CursorLeft { .. } => {
+            // Cursor left window - tell egui pointer is gone
+            Some(egui::Event::PointerGone)
         }
         WindowEvent::MouseInput { state, button, .. } => {
-            // Convert physical pixels to logical pixels
-            let pos = window.cursor_position()
-                .map(|p| egui::pos2(p.x as f32 / scale, p.y as f32 / scale))
-                .unwrap_or_default();
+            // Use tracked cursor position (reliable) instead of querying window
             let button = match button {
                 TaoMouseButton::Left => egui::PointerButton::Primary,
                 TaoMouseButton::Right => egui::PointerButton::Secondary,
@@ -303,7 +306,7 @@ fn convert_window_event(event: &WindowEvent, window: &tao::window::Window, scale
             };
             let pressed = *state == ElementState::Pressed;
             Some(egui::Event::PointerButton {
-                pos,
+                pos: *cursor_pos,
                 button,
                 pressed,
                 modifiers: egui::Modifiers::default(),
