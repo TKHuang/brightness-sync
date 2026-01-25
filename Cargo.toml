@@ -1,0 +1,53 @@
+[package]
+name = "brightness-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Monitor brightness synchronization tool using DDC/CI"
+authors = ["TK"]
+license = "MIT"
+
+[dependencies]
+# DDC/CI communication
+ddc-hi = "0.4"
+
+# System tray
+tray-icon = "0.19"
+
+# Window management (same family as tray-icon)
+tao = "0.30"
+
+# GUI rendering
+egui = "0.29"
+egui_glow = "0.29"
+glow = "0.14"
+
+# OpenGL context
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+
+# Configuration
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+directories = "5.0"
+
+# Windows startup
+auto-launch = "0.5"
+
+# Utilities
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
+parking_lot = "0.12"
+
+# Windows-specific
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"

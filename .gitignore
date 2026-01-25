@@ -1,0 +1,30 @@
+# Build artifacts
+/target/
+*.exe
+
+# IDE and editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Build logs
+build_error.log
+*.log
+
+# OS generated
+.DS_Store
+Thumbs.db
+
+# Local configuration (keep sample files)
+.env
+*.local
+
+# Agent/tool directories (project-specific, not part of source)
+.agent/
+.claude/
+.cursor/
+.serena/
+_bmad/
+.mcp.json
