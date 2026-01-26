@@ -93,6 +93,7 @@ impl SyncEngine {
     }
 
     /// Check if the engine is running
+    #[allow(dead_code)]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
@@ -108,6 +109,7 @@ impl SyncEngine {
     }
 
     /// Force an immediate sync cycle
+    #[allow(dead_code)]
     pub fn force_sync(&self) {
         self.last_brightness.store(255, Ordering::SeqCst);
     }

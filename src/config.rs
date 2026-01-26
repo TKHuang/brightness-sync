@@ -25,6 +25,46 @@ fn default_poll_interval() -> u32 {
     10
 }
 
+/// Tray icon text color presets
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TrayTextColor {
+    #[default]
+    White,
+    Black,
+    Yellow,
+    Cyan,
+}
+
+impl TrayTextColor {
+    /// Get RGBA values for the color
+    pub fn rgba(&self) -> [u8; 4] {
+        match self {
+            TrayTextColor::White => [0xFF, 0xFF, 0xFF, 0xFF],
+            TrayTextColor::Black => [0x00, 0x00, 0x00, 0xFF],
+            TrayTextColor::Yellow => [0xFF, 0xEB, 0x3B, 0xFF],
+            TrayTextColor::Cyan => [0x00, 0xBC, 0xD4, 0xFF],
+        }
+    }
+
+    /// Display name for UI
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TrayTextColor::White => "White",
+            TrayTextColor::Black => "Black",
+            TrayTextColor::Yellow => "Yellow",
+            TrayTextColor::Cyan => "Cyan",
+        }
+    }
+
+    /// All variants for iteration in UI
+    pub const ALL: &'static [TrayTextColor] = &[
+        TrayTextColor::White,
+        TrayTextColor::Black,
+        TrayTextColor::Yellow,
+        TrayTextColor::Cyan,
+    ];
+}
+
 /// Main application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -42,6 +82,9 @@ pub struct Config {
     /// Whether to start in paused state
     #[serde(default)]
     pub start_paused: bool,
+    /// Tray icon text color
+    #[serde(default)]
+    pub tray_text_color: TrayTextColor,
 }
 
 impl Default for Config {
@@ -52,6 +95,7 @@ impl Default for Config {
             poll_interval_secs: 10,
             start_with_windows: false,
             start_paused: false,
+            tray_text_color: TrayTextColor::default(),
         }
     }
 }
@@ -119,6 +163,7 @@ impl Config {
     }
 
     /// Add or update a target monitor configuration
+    #[allow(dead_code)]
     pub fn set_target(&mut self, monitor_id: String, offset: i8, scale: f32) {
         if let Some(target) = self.targets.iter_mut().find(|t| t.monitor_id == monitor_id) {
             target.offset = offset.clamp(-100, 100);
@@ -133,11 +178,13 @@ impl Config {
     }
 
     /// Remove a target monitor from configuration
+    #[allow(dead_code)]
     pub fn remove_target(&mut self, monitor_id: &str) {
         self.targets.retain(|t| t.monitor_id != monitor_id);
     }
 
     /// Check if a monitor is configured as a target
+    #[allow(dead_code)]
     pub fn is_target(&self, monitor_id: &str) -> bool {
         self.targets.iter().any(|t| t.monitor_id == monitor_id)
     }

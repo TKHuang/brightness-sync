@@ -1,4 +1,4 @@
-use crate::config::{Config, TargetConfig};
+use crate::config::{Config, TargetConfig, TrayTextColor};
 use crate::ddc::{DdcManager, Monitor};
 use egui;
 use parking_lot::RwLock;
@@ -12,6 +12,7 @@ pub struct SettingsWindow {
     target_states: Vec<TargetState>,
     poll_interval: u32,
     start_with_windows: bool,
+    tray_text_color: TrayTextColor,
     needs_refresh: bool,
     status_message: Option<(String, bool)>, // (message, is_error)
     should_close: bool,
@@ -38,6 +39,7 @@ impl SettingsWindow {
             target_states: Vec::new(),
             poll_interval: cfg.poll_interval_secs,
             start_with_windows: cfg.start_with_windows,
+            tray_text_color: cfg.tray_text_color,
             needs_refresh: true,
             status_message: None,
             should_close: false,
@@ -90,6 +92,7 @@ impl SettingsWindow {
         cfg.source_monitor = self.selected_source.clone();
         cfg.poll_interval_secs = self.poll_interval;
         cfg.start_with_windows = self.start_with_windows;
+        cfg.tray_text_color = self.tray_text_color;
 
         // Update targets
         cfg.targets.clear();
@@ -148,7 +151,11 @@ impl SettingsWindow {
 
         ui.separator();
         
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Reserve 60px for footer (separator + buttons + spacing)
+        let scroll_height = ui.available_height() - 60.0;
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height.max(100.0))
+            .show(ui, |ui| {
             ui.add_space(10.0);
             
             // --- Source Monitor Config ---
@@ -247,7 +254,7 @@ impl SettingsWindow {
             // --- App Settings ---
             ui.label(egui::RichText::new("PREFERENCES").size(12.0).strong().color(egui::Color32::GRAY));
             ui.add_space(4.0);
-            
+
             egui::Frame::group(ui.style())
                 .rounding(egui::Rounding::same(8.0))
                 .fill(ui.style().visuals.faint_bg_color)
@@ -259,6 +266,38 @@ impl SettingsWindow {
                     });
                     ui.add_space(4.0);
                     ui.checkbox(&mut self.start_with_windows, "Start with Windows");
+                });
+
+            ui.add_space(20.0);
+
+            // --- Tray Icon Settings ---
+            ui.label(egui::RichText::new("TRAY ICON").size(12.0).strong().color(egui::Color32::GRAY));
+            ui.add_space(4.0);
+
+            egui::Frame::group(ui.style())
+                .rounding(egui::Rounding::same(8.0))
+                .fill(ui.style().visuals.faint_bg_color)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Text Color:");
+
+                        egui::ComboBox::from_id_salt("tray_text_color")
+                            .selected_text(self.tray_text_color.display_name())
+                            .show_ui(ui, |ui| {
+                                for &color in TrayTextColor::ALL {
+                                    ui.selectable_value(
+                                        &mut self.tray_text_color,
+                                        color,
+                                        color.display_name(),
+                                    );
+                                }
+                            });
+
+                        ui.add_space(20.0);
+                        ui.label("Preview:");
+                        self.draw_icon_preview(ui, 32.0);
+                    });
                 });
 
             ui.add_space(20.0);
@@ -284,6 +323,31 @@ impl SettingsWindow {
             });
         });
         ui.add_space(10.0);
+    }
+
+    /// Draw a live preview of the tray icon
+    fn draw_icon_preview(&self, ui: &mut egui::Ui, size: f32) {
+        let (rect, _response) = ui.allocate_exact_size(
+            egui::vec2(size, size),
+            egui::Sense::hover(),
+        );
+
+        // Background circle (green for preview - active state)
+        let bg_color = egui::Color32::from_rgb(0x4C, 0xAF, 0x50);
+        ui.painter().circle_filled(rect.center(), size / 2.0 - 1.0, bg_color);
+
+        // Text color from settings
+        let text_rgba = self.tray_text_color.rgba();
+        let text_color = egui::Color32::from_rgb(text_rgba[0], text_rgba[1], text_rgba[2]);
+
+        // Draw "85" as sample text
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "85",
+            egui::FontId::proportional(size * 0.4),
+            text_color,
+        );
     }
 }
 

@@ -8,7 +8,7 @@ mod ui;
 
 use crate::config::Config;
 use crate::sync::SyncEngine;
-use crate::tray::{TrayManager, TrayMsg};
+use crate::tray::{TrayManager, TrayMsg, TrayStatus};
 use crate::ui::SettingsWindow;
 use anyhow::Result;
 use glow::HasContext;
@@ -82,7 +82,15 @@ fn main() -> Result<()> {
     // Initialize tray
     let tray = match TrayManager::new() {
         Ok(t) => {
-            t.set_paused(sync_engine.is_paused());
+            // Initial tray status update
+            let cfg = config.read();
+            let status = match sync_engine.last_brightness() {
+                Some(b) if sync_engine.is_paused() => TrayStatus::Paused(b),
+                Some(b) => TrayStatus::Active(b),
+                None => TrayStatus::Error,
+            };
+            t.update_status(status, cfg.tray_text_color);
+            drop(cfg);
             Some(t)
         }
         Err(e) => {
@@ -94,6 +102,9 @@ fn main() -> Result<()> {
     let mut window_visible = false;
     let mut raw_input = egui::RawInput::default();
     let mut cursor_pos = egui::Pos2::ZERO; // Track cursor position for click events
+    let mut last_tray_brightness: Option<u8> = None; // Track last displayed brightness
+    let mut last_tray_paused = sync_engine.is_paused(); // Track last paused state
+    let mut last_tray_text_color = config.read().tray_text_color; // Track last text color
 
     // Run event loop
     event_loop.run(move |event, _, control_flow| {
@@ -116,13 +127,12 @@ fn main() -> Result<()> {
                     TrayMsg::TogglePause => {
                         if sync_engine.is_paused() {
                             sync_engine.resume();
-                            tray.set_paused(false);
                             log::info!("Sync resumed");
                         } else {
                             sync_engine.pause();
-                            tray.set_paused(true);
                             log::info!("Sync paused");
                         }
+                        // Tray status will be updated in MainEventsCleared
                     }
                     TrayMsg::Exit => {
                         log::info!("Exit requested");
@@ -204,16 +214,37 @@ fn main() -> Result<()> {
 
                 gl_surface.swap_buffers(&gl_context).unwrap();
 
-                // Handle platform output (cursor changes, etc.)
-                if full_output.platform_output.cursor_icon != egui::CursorIcon::Default {
-                    // Could handle cursor changes here
+                // Request another frame if egui needs it (animations, interactions)
+                if egui_ctx.has_requested_repaint() {
+                    window.request_redraw();
                 }
             }
             Event::MainEventsCleared => {
-                // Request redraw if window is visible
-                if window_visible {
-                    window.request_redraw();
+                // Update tray icon if brightness, paused state, or text color changed
+                if let Some(ref tray) = tray {
+                    let current_brightness = sync_engine.last_brightness();
+                    let current_paused = sync_engine.is_paused();
+                    let current_text_color = config.read().tray_text_color;
+
+                    let needs_update = current_brightness != last_tray_brightness
+                        || current_paused != last_tray_paused
+                        || current_text_color != last_tray_text_color;
+
+                    if needs_update {
+                        let status = match current_brightness {
+                            Some(b) if current_paused => TrayStatus::Paused(b),
+                            Some(b) => TrayStatus::Active(b),
+                            None => TrayStatus::Error,
+                        };
+                        tray.update_status(status, current_text_color);
+                        last_tray_brightness = current_brightness;
+                        last_tray_paused = current_paused;
+                        last_tray_text_color = current_text_color;
+                    }
                 }
+
+                // Note: Redraws are requested by egui when needed (via repaint_after)
+                // No need to continuously request redraws here
             }
             Event::LoopDestroyed => {
                 painter.destroy();
