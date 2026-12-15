@@ -1,6 +1,12 @@
 name: Windows release
 
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build
+        required: true
+        type: string
   push:
     tags:
       - 'release-v*'
@@ -13,11 +19,13 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 60
     env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RUSTUP_TOOLCHAIN: '1.100.1'
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Install Rust
@@ -28,7 +36,7 @@ jobs:
           $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = $metadata.packages[0].version
-          if ($env:GITHUB_REF_NAME -cne "release-v$version") {
+          if ($env:RELEASE_TAG -cne "release-v$version") {
             throw "Tag must match Cargo.toml version $version"
           }
           "VERSION=$version" >> $env:GITHUB_ENV
@@ -47,4 +55,4 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/brightness-sync.exe $exe
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii
-          gh release create "$env:GITHUB_REF_NAME" $exe "$exe.sha256" --verify-tag --title "Brightness Sync v$env:VERSION" --notes-from-tag
+          gh release create "$env:RELEASE_TAG" $exe "$exe.sha256" --verify-tag --title "Brightness Sync v$env:VERSION" --notes-from-tag
