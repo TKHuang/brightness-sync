@@ -2,7 +2,9 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("assets/icon.ico");
+        if std::path::Path::new("assets/icon.ico").is_file() {
+            res.set_icon("assets/icon.ico");
+        }
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -27,8 +29,6 @@ fn main() {
 </assembly>
 "#,
         );
-        if let Err(e) = res.compile() {
-            eprintln!("Warning: Failed to compile Windows resources: {}", e);
-        }
+        res.compile().expect("Failed to compile Windows resources");
     }
 }

@@ -1,7 +1,8 @@
-use crate::config::Config;
-use crate::ddc::{calculate_target_brightness, DdcManager, Monitor};
-use anyhow::Result;
+use crate::config::{Config, TargetConfig};
+use crate::ddc::{calculate_target_brightness, DdcManager};
+use anyhow::{Context, Result};
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -15,7 +16,9 @@ pub struct SyncEngine {
     running: Arc<AtomicBool>,
     /// Whether sync is paused
     paused: Arc<AtomicBool>,
-    /// Last known source brightness (for change detection)
+    /// Request to re-read every target and resync on the next cycle
+    resync: Arc<AtomicBool>,
+    /// Last known source brightness (255 = unknown)
     last_brightness: Arc<AtomicU8>,
     /// Handle to the sync thread
     thread_handle: Option<JoinHandle<()>>,
@@ -28,7 +31,8 @@ impl SyncEngine {
             config,
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
-            last_brightness: Arc::new(AtomicU8::new(255)), // Invalid value to force first sync
+            resync: Arc::new(AtomicBool::new(false)),
+            last_brightness: Arc::new(AtomicU8::new(255)),
             thread_handle: None,
         }
     }
@@ -43,9 +47,9 @@ impl SyncEngine {
         let config = Arc::clone(&self.config);
         let running = Arc::clone(&self.running);
         let paused = Arc::clone(&self.paused);
+        let resync = Arc::clone(&self.resync);
         let last_brightness = Arc::clone(&self.last_brightness);
 
-        // Check if we should start paused
         if config.read().start_paused {
             paused.store(true, Ordering::SeqCst);
         }
@@ -53,7 +57,7 @@ impl SyncEngine {
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
-            sync_loop(config, running, paused, last_brightness);
+            sync_loop(config, running, paused, resync, last_brightness);
         });
 
         self.thread_handle = Some(handle);
@@ -66,7 +70,6 @@ impl SyncEngine {
         self.running.store(false, Ordering::SeqCst);
 
         if let Some(handle) = self.thread_handle.take() {
-            // Give the thread a moment to finish
             let _ = handle.join();
         }
 
@@ -79,11 +82,10 @@ impl SyncEngine {
         log::info!("Sync paused");
     }
 
-    /// Resume synchronization
+    /// Resume synchronization and resync every target immediately
     pub fn resume(&self) {
+        self.resync.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
-        // Reset last brightness to force immediate sync
-        self.last_brightness.store(255, Ordering::SeqCst);
         log::info!("Sync resumed");
     }
 
@@ -108,10 +110,10 @@ impl SyncEngine {
         }
     }
 
-    /// Force an immediate sync cycle
+    /// Force an immediate sync cycle that re-reads every target
     #[allow(dead_code)]
     pub fn force_sync(&self) {
-        self.last_brightness.store(255, Ordering::SeqCst);
+        self.resync.store(true, Ordering::SeqCst);
     }
 }
 
@@ -121,58 +123,296 @@ impl Drop for SyncEngine {
     }
 }
 
-/// State for a single target monitor's ongoing brightness transition
-struct TransitionTarget {
-    monitor: Monitor,
-    /// Brightness when this transition started (where we're coming from)
-    start_brightness: f32,
-    /// Desired final brightness
-    end_brightness: u8,
-}
-
-/// Active transition state shared across tick iterations
-struct Transition {
-    targets: Vec<TransitionTarget>,
-    start_time: Instant,
-    duration: Duration,
-}
-
-impl Transition {
-    /// Progress factor 0.0..=1.0 based on elapsed time
-    fn progress(&self) -> f32 {
-        let elapsed = self.start_time.elapsed().as_secs_f32();
-        (elapsed / self.duration.as_secs_f32()).clamp(0.0, 1.0)
-    }
-
-    fn is_complete(&self) -> bool {
-        self.start_time.elapsed() >= self.duration
-    }
-
-    /// Calculate current interpolated brightness for a target
-    fn interpolated(start: f32, end: u8, t: f32) -> u8 {
-        (start + (end as f32 - start) * t).round().clamp(0.0, 100.0) as u8
-    }
-}
-
 /// Tick interval used during active transitions (200ms for smooth stepping)
 const TRANSITION_TICK: Duration = Duration::from_millis(200);
 
 /// Duration of smooth brightness transitions
 const TRANSITION_DURATION: Duration = Duration::from_secs(3);
 
+/// Longest idle sleep, keeps stop/pause/resume/settings changes responsive
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// Shortest sleep between loop iterations, so the loop can never busy-spin
+const MIN_SLEEP: Duration = Duration::from_millis(20);
+
+/// Failed poll cycles before the monitor list is re-enumerated
+const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+
+/// Brightness access by monitor id. Monitors are looked up on every call so
+/// a re-enumeration never leaves a stale display index behind.
+trait Displays {
+    fn read(&mut self, id: &str) -> Result<u8>;
+    fn write(&mut self, id: &str, value: u8) -> Result<()>;
+    fn rescan(&mut self);
+}
+
+impl Displays for DdcManager {
+    fn read(&mut self, id: &str) -> Result<u8> {
+        let monitor = self
+            .find_monitor(id)
+            .with_context(|| format!("Monitor not found: {}", id))?;
+        self.get_brightness(&monitor)
+    }
+
+    fn write(&mut self, id: &str, value: u8) -> Result<()> {
+        let monitor = self
+            .find_monitor(id)
+            .with_context(|| format!("Monitor not found: {}", id))?;
+        self.set_brightness(&monitor, value)
+    }
+
+    fn rescan(&mut self) {
+        if let Err(e) = self.refresh() {
+            log::warn!("Failed to refresh monitor list: {}", e);
+        }
+    }
+}
+
+/// One target monitor's ongoing brightness transition
+struct TargetTransition {
+    start: f32,
+    end: u8,
+    started: Instant,
+}
+
+impl TargetTransition {
+    /// Brightness to show at `now`, and whether the transition is finished.
+    /// Once finished the value is exactly `end`.
+    fn value_at(&self, now: Instant) -> (u8, bool) {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let t = elapsed / TRANSITION_DURATION.as_secs_f32();
+        if t >= 1.0 {
+            (self.end, true)
+        } else {
+            let value = self.start + (self.end as f32 - self.start) * t;
+            (value.round().clamp(0.0, 100.0) as u8, false)
+        }
+    }
+}
+
+fn poll_interval(cfg: &Config) -> Duration {
+    Duration::from_secs(cfg.poll_interval_secs.max(1) as u64)
+}
+
+/// Sync state owned by the background loop
+struct SyncState {
+    /// Active transitions keyed by target monitor id
+    transitions: HashMap<String, TargetTransition>,
+    /// Last brightness confirmed on each target (successful read or write)
+    known: HashMap<String, u8>,
+    /// Source and targets the current transitions were planned with
+    applied: Option<(Option<String>, Vec<TargetConfig>)>,
+    /// When the source was last polled; `None` means poll now
+    last_poll: Option<Instant>,
+    /// Forget `known` and re-read every target on the next successful poll
+    needs_resync: bool,
+    /// A target write failed since the last poll
+    write_failed: bool,
+    consecutive_errors: u32,
+}
+
+impl SyncState {
+    fn new() -> Self {
+        Self {
+            transitions: HashMap::new(),
+            known: HashMap::new(),
+            applied: None,
+            last_poll: None,
+            needs_resync: true,
+            write_failed: false,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn request_resync(&mut self) {
+        self.needs_resync = true;
+        self.last_poll = None;
+    }
+
+    /// Drop in-flight transitions; targets may change while paused, so
+    /// resync when sync continues.
+    fn pause(&mut self) {
+        self.transitions.clear();
+        self.request_resync();
+    }
+
+    /// Run one loop iteration. Returns the source brightness when polled.
+    fn tick(&mut self, displays: &mut impl Displays, cfg: &Config, now: Instant) -> Option<u8> {
+        let unchanged = self.applied.as_ref().is_some_and(|(source, targets)| {
+            *source == cfg.source_monitor && *targets == cfg.targets
+        });
+        if !unchanged {
+            self.transitions.clear();
+            self.applied = Some((cfg.source_monitor.clone(), cfg.targets.clone()));
+            self.last_poll = None;
+        }
+
+        let due = self.last_poll.map_or(true, |t| {
+            now.saturating_duration_since(t) >= poll_interval(cfg)
+        });
+        let polled = if due {
+            self.last_poll = Some(now);
+            self.poll(displays, cfg, now)
+        } else {
+            None
+        };
+
+        self.advance(displays, now);
+        polled
+    }
+
+    /// Read the source and plan a transition for every target that is not
+    /// already at (or heading to) its desired brightness.
+    fn poll(&mut self, displays: &mut impl Displays, cfg: &Config, now: Instant) -> Option<u8> {
+        let is_target = |id: &String| cfg.targets.iter().any(|t| t.monitor_id == *id);
+        self.transitions.retain(|id, _| is_target(id));
+        self.known.retain(|id, _| is_target(id));
+
+        let Some(source_id) = cfg.source_monitor.as_deref() else {
+            log::trace!("No source monitor configured");
+            return None;
+        };
+        if cfg.targets.is_empty() {
+            log::trace!("No target monitors configured");
+            return None;
+        }
+
+        let source = match displays.read(source_id) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to read source brightness: {}", e);
+                self.record_failure(displays);
+                return None;
+            }
+        };
+
+        if self.needs_resync {
+            self.needs_resync = false;
+            self.transitions.clear();
+            self.known.clear();
+        }
+
+        let mut failed = std::mem::take(&mut self.write_failed);
+        for target in &cfg.targets {
+            let id = &target.monitor_id;
+            let desired = calculate_target_brightness(source, target.offset, target.scale);
+            if self.transitions.get(id).is_some_and(|tr| tr.end == desired) {
+                continue;
+            }
+
+            let current = match self.known.get(id) {
+                Some(&value) => value,
+                None => match displays.read(id) {
+                    Ok(value) => {
+                        self.known.insert(id.clone(), value);
+                        value
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to read brightness from {}: {}", id, e);
+                        self.transitions.remove(id);
+                        failed = true;
+                        continue;
+                    }
+                },
+            };
+
+            if current == desired {
+                self.transitions.remove(id);
+                continue;
+            }
+
+            log::info!(
+                "Transitioning {} from {} to {} over {:.1}s (source: {}, offset: {}, scale: {:.1})",
+                id,
+                current,
+                desired,
+                TRANSITION_DURATION.as_secs_f32(),
+                source,
+                target.offset,
+                target.scale
+            );
+            self.transitions.insert(
+                id.clone(),
+                TargetTransition {
+                    start: current as f32,
+                    end: desired,
+                    started: now,
+                },
+            );
+        }
+
+        if failed {
+            self.record_failure(displays);
+        } else {
+            self.consecutive_errors = 0;
+        }
+        Some(source)
+    }
+
+    /// Step every active transition. A failed write drops only that target;
+    /// the next poll re-reads and retries it.
+    fn advance(&mut self, displays: &mut impl Displays, now: Instant) {
+        let known = &mut self.known;
+        let mut write_failed = false;
+        self.transitions.retain(|id, tr| {
+            let (value, done) = tr.value_at(now);
+            if known.get(id) == Some(&value) {
+                return !done;
+            }
+            match displays.write(id, value) {
+                Ok(()) => {
+                    log::trace!("{} brightness = {}", id, value);
+                    known.insert(id.clone(), value);
+                    !done
+                }
+                Err(e) => {
+                    log::warn!("Failed to set brightness on {}: {}", id, e);
+                    known.remove(id);
+                    write_failed = true;
+                    false
+                }
+            }
+        });
+        self.write_failed |= write_failed;
+    }
+
+    fn record_failure(&mut self, displays: &mut impl Displays) {
+        self.consecutive_errors += 1;
+        if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            log::info!("Refreshing monitor list due to errors");
+            displays.rescan();
+            self.known.clear();
+            self.consecutive_errors = 0;
+        }
+    }
+
+    fn sleep_duration(&self, cfg: &Config, paused: bool, now: Instant) -> Duration {
+        if paused {
+            return IDLE_TICK;
+        }
+        if !self.transitions.is_empty() {
+            return TRANSITION_TICK;
+        }
+        let until_poll = self.last_poll.map_or(Duration::ZERO, |t| {
+            poll_interval(cfg).saturating_sub(now.saturating_duration_since(t))
+        });
+        until_poll.clamp(MIN_SLEEP, IDLE_TICK)
+    }
+}
+
 /// Main synchronization loop (runs in background thread)
 ///
-/// Sleeps for the full poll interval when idle. During active transitions,
-/// switches to fast 200ms ticks for smooth brightness stepping. Source is
-/// polled whenever a tick coincides with the poll schedule; transitions are
-/// cancelled/retargeted immediately when the source brightness changes.
+/// Polls the source on the configured interval, or right away after a
+/// settings change, resume or forced sync. Each target transitions on its
+/// own, so a failing target is retried on later polls without restarting
+/// healthy ones.
 fn sync_loop(
     config: Arc<RwLock<Config>>,
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    resync: Arc<AtomicBool>,
     last_brightness: Arc<AtomicU8>,
 ) {
-    // Initialize DDC manager
     let mut ddc = match DdcManager::new() {
         Ok(d) => d,
         Err(e) => {
@@ -181,196 +421,237 @@ fn sync_loop(
         }
     };
 
-    let mut consecutive_errors = 0u32;
-    const MAX_CONSECUTIVE_ERRORS: u32 = 5;
-
-    let mut last_poll = Instant::now();
-    let mut transition: Option<Transition> = None;
-    // Brightness value most recently sent to each target (by monitor id).
-    // Used as the start point when retargeting mid-transition so we don't
-    // need an extra DDC read.
-    let mut last_set: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut state = SyncState::new();
 
     while running.load(Ordering::SeqCst) {
-        // Adaptive sleep: fast ticks during transitions, poll_interval when idle
         let cfg = config.read().clone();
-        let poll_interval = Duration::from_secs(cfg.poll_interval_secs as u64);
+        let is_paused = paused.load(Ordering::SeqCst);
 
-        let sleep_dur = if transition.is_some() {
-            TRANSITION_TICK
+        if is_paused {
+            state.pause();
         } else {
-            // Sleep until next poll, but cap so we stay responsive to stop/pause
-            let until_next_poll = poll_interval
-                .checked_sub(last_poll.elapsed())
-                .unwrap_or(Duration::ZERO);
-            // Don't sleep longer than 1s so shutdown stays responsive
-            until_next_poll.min(Duration::from_secs(1))
-        };
-
-        thread::sleep(sleep_dur);
-
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-
-        // Skip everything if paused — also clear any running transition
-        if paused.load(Ordering::SeqCst) {
-            transition = None;
-            continue;
-        }
-
-        // --- Poll source on schedule ---
-        if last_poll.elapsed() >= poll_interval {
-            last_poll = Instant::now();
-
-            let source_id = match &cfg.source_monitor {
-                Some(id) => id.clone(),
-                None => {
-                    log::trace!("No source monitor configured");
-                    continue;
-                }
-            };
-
-            if cfg.targets.is_empty() {
-                log::trace!("No target monitors configured");
-                continue;
+            if resync.swap(false, Ordering::SeqCst) {
+                state.request_resync();
             }
-
-            let source = match ddc.find_monitor(&source_id) {
-                Some(m) => m,
-                None => {
-                    log::warn!("Source monitor not found: {}", source_id);
-                    consecutive_errors += 1;
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                        log::info!("Refreshing monitor list due to errors");
-                        let _ = ddc.refresh();
-                        consecutive_errors = 0;
-                    }
-                    continue;
-                }
-            };
-
-            let source_brightness = match ddc.get_brightness(&source) {
-                Ok(b) => b,
-                Err(e) => {
-                    log::warn!("Failed to read source brightness: {}", e);
-                    consecutive_errors += 1;
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                        let _ = ddc.refresh();
-                        consecutive_errors = 0;
-                    }
-                    continue;
-                }
-            };
-
-            consecutive_errors = 0;
-
-            let last = last_brightness.load(Ordering::SeqCst);
-            if source_brightness == last {
-                log::trace!("Brightness unchanged at {}", source_brightness);
-                // Don't continue — still need to advance any active transition below
-            } else {
-                log::debug!(
-                    "Source brightness changed: {} -> {}",
-                    if last <= 100 {
-                        last.to_string()
-                    } else {
-                        "?".to_string()
-                    },
-                    source_brightness
-                );
-                last_brightness.store(source_brightness, Ordering::SeqCst);
-
-                // Build new transition — replaces any in-progress one
-                let mut targets = Vec::new();
-                for target_cfg in &cfg.targets {
-                    let target = match ddc.find_monitor(&target_cfg.monitor_id) {
-                        Some(m) => m,
-                        None => {
-                            log::warn!("Target monitor not found: {}", target_cfg.monitor_id);
-                            continue;
-                        }
-                    };
-
-                    let end_brightness = calculate_target_brightness(
-                        source_brightness,
-                        target_cfg.offset,
-                        target_cfg.scale,
-                    );
-
-                    // Start from last value we sent (avoids DDC read + smooth retarget)
-                    // If we haven't sent anything yet, read from the monitor
-                    let start_brightness = if let Some(&last_val) = last_set.get(&target.id) {
-                        last_val as f32
-                    } else {
-                        match ddc.get_brightness(&target) {
-                            Ok(b) => b as f32,
-                            Err(e) => {
-                                log::warn!("Failed to read brightness from {}: {}", target.name, e);
-                                continue;
-                            }
-                        }
-                    };
-
-                    // If already at target, skip this monitor
-                    if (start_brightness - end_brightness as f32).abs() < 0.5 {
-                        continue;
-                    }
-
-                    log::info!(
-                        "Transitioning {} from {:.0} to {} over {:.1}s (source: {}, offset: {}, scale: {:.1})",
-                        target.name,
-                        start_brightness,
-                        end_brightness,
-                        TRANSITION_DURATION.as_secs_f32(),
-                        source_brightness,
-                        target_cfg.offset,
-                        target_cfg.scale
-                    );
-
-                    targets.push(TransitionTarget {
-                        monitor: target,
-                        start_brightness,
-                        end_brightness,
-                    });
-                }
-
-                if targets.is_empty() {
-                    transition = None;
-                } else {
-                    transition = Some(Transition {
-                        targets,
-                        start_time: Instant::now(),
-                        duration: TRANSITION_DURATION,
-                    });
-                }
+            if let Some(source) = state.tick(&mut ddc, &cfg, Instant::now()) {
+                last_brightness.store(source, Ordering::SeqCst);
             }
         }
 
-        // --- Advance active transition ---
-        if let Some(ref active) = transition {
-            let t = active.progress();
-            for tt in &active.targets {
-                let value = Transition::interpolated(tt.start_brightness, tt.end_brightness, t);
-                if let Err(e) = ddc.set_brightness(&tt.monitor, value) {
-                    log::warn!("Failed to set brightness on {}: {}", tt.monitor.name, e);
-                } else {
-                    log::trace!(
-                        "Transition {:.0}%: {} brightness = {}",
-                        t * 100.0,
-                        tt.monitor.name,
-                        value
-                    );
-                    last_set.insert(tt.monitor.id.clone(), value);
-                }
-            }
-
-            if active.is_complete() {
-                log::debug!("Transition complete");
-                transition = None;
-            }
-        }
+        thread::sleep(state.sleep_duration(&cfg, is_paused, Instant::now()));
     }
 
     log::debug!("Sync loop exited");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+    use std::collections::HashSet;
+
+    #[derive(Default)]
+    struct FakeDisplays {
+        values: HashMap<String, u8>,
+        unreadable: HashSet<String>,
+        unwritable: HashSet<String>,
+        writes: Vec<(String, u8)>,
+        rescans: u32,
+    }
+
+    impl FakeDisplays {
+        fn new(values: &[(&str, u8)]) -> Self {
+            Self {
+                values: values.iter().map(|(id, v)| (id.to_string(), *v)).collect(),
+                ..Self::default()
+            }
+        }
+
+        fn value(&self, id: &str) -> u8 {
+            self.values[id]
+        }
+
+        fn writes_to(&self, id: &str) -> usize {
+            self.writes.iter().filter(|(w, _)| w == id).count()
+        }
+    }
+
+    impl Displays for FakeDisplays {
+        fn read(&mut self, id: &str) -> Result<u8> {
+            if self.unreadable.contains(id) {
+                bail!("{} disconnected", id);
+            }
+            self.values.get(id).copied().context("unknown monitor")
+        }
+
+        fn write(&mut self, id: &str, value: u8) -> Result<()> {
+            if self.unreadable.contains(id) || self.unwritable.contains(id) {
+                bail!("{} write failed", id);
+            }
+            self.values.insert(id.to_string(), value);
+            self.writes.push((id.to_string(), value));
+            Ok(())
+        }
+
+        fn rescan(&mut self) {
+            self.rescans += 1;
+        }
+    }
+
+    fn config(targets: &[(&str, i8)]) -> Config {
+        Config {
+            source_monitor: Some("src".to_string()),
+            targets: targets
+                .iter()
+                .map(|(id, offset)| TargetConfig {
+                    monitor_id: id.to_string(),
+                    offset: *offset,
+                    scale: 1.0,
+                })
+                .collect(),
+            poll_interval_secs: 10,
+            ..Config::default()
+        }
+    }
+
+    fn secs(s: f32) -> Duration {
+        Duration::from_secs_f32(s)
+    }
+
+    #[test]
+    fn transition_ends_exactly_on_target() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20)]);
+        let cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+
+        assert_eq!(state.tick(&mut fake, &cfg, t0), Some(80));
+        state.tick(&mut fake, &cfg, t0 + secs(1.0));
+        let mid = fake.value("a");
+        assert!(mid > 20 && mid < 80, "intermediate value {}", mid);
+
+        state.tick(&mut fake, &cfg, t0 + secs(5.0));
+        assert_eq!(fake.value("a"), 80);
+        assert!(state.transitions.is_empty());
+    }
+
+    #[test]
+    fn never_sleeps_zero_when_poll_overdue() {
+        let mut fake = FakeDisplays::new(&[("src", 50), ("a", 50)]);
+        let cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+        state.tick(&mut fake, &cfg, t0);
+
+        state.pause();
+        let late = t0 + secs(60.0);
+        assert_eq!(state.sleep_duration(&cfg, true, late), IDLE_TICK);
+        assert!(state.sleep_duration(&cfg, false, late) >= MIN_SLEEP);
+    }
+
+    #[test]
+    fn resume_resyncs_with_unchanged_source() {
+        let mut fake = FakeDisplays::new(&[("src", 50), ("a", 50)]);
+        let cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+        state.tick(&mut fake, &cfg, t0);
+        assert!(fake.writes.is_empty());
+
+        state.pause();
+        fake.values.insert("a".to_string(), 10);
+
+        let t1 = t0 + secs(1.0);
+        assert_eq!(state.tick(&mut fake, &cfg, t1), Some(50));
+        state.tick(&mut fake, &cfg, t1 + secs(4.0));
+        assert_eq!(fake.value("a"), 50);
+    }
+
+    #[test]
+    fn settings_change_retargets_active_transition() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20)]);
+        let mut cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+        state.tick(&mut fake, &cfg, t0);
+        state.tick(&mut fake, &cfg, t0 + secs(1.0));
+
+        cfg.targets[0].offset = -30;
+        state.tick(&mut fake, &cfg, t0 + secs(1.2));
+        assert_eq!(state.transitions["a"].end, 50);
+
+        state.tick(&mut fake, &cfg, t0 + secs(5.0));
+        assert_eq!(fake.value("a"), 50);
+    }
+
+    #[test]
+    fn removed_target_stops_transitioning() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20), ("b", 20)]);
+        let mut cfg = config(&[("a", 0), ("b", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+        state.tick(&mut fake, &cfg, t0);
+        state.tick(&mut fake, &cfg, t0 + secs(1.0));
+        let b_before = fake.value("b");
+
+        cfg.targets.retain(|t| t.monitor_id == "a");
+        state.tick(&mut fake, &cfg, t0 + secs(1.2));
+        state.tick(&mut fake, &cfg, t0 + secs(5.0));
+        assert_eq!(fake.value("a"), 80);
+        assert_eq!(fake.value("b"), b_before);
+    }
+
+    #[test]
+    fn failed_target_retried_without_restarting_healthy_one() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20), ("b", 20)]);
+        fake.unreadable.insert("b".to_string());
+        let cfg = config(&[("a", 0), ("b", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+
+        state.tick(&mut fake, &cfg, t0);
+        state.tick(&mut fake, &cfg, t0 + secs(5.0));
+        assert_eq!(fake.value("a"), 80);
+        let a_writes = fake.writes_to("a");
+
+        fake.unreadable.clear();
+        let t1 = t0 + secs(10.0);
+        state.tick(&mut fake, &cfg, t1);
+        state.tick(&mut fake, &cfg, t1 + secs(4.0));
+        assert_eq!(fake.value("b"), 80);
+        assert_eq!(fake.writes_to("a"), a_writes);
+    }
+
+    #[test]
+    fn failed_write_is_retried_on_next_poll() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20)]);
+        fake.unwritable.insert("a".to_string());
+        let cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+
+        state.tick(&mut fake, &cfg, t0);
+        state.tick(&mut fake, &cfg, t0 + secs(1.0));
+        assert!(state.transitions.is_empty());
+
+        fake.unwritable.clear();
+        let t1 = t0 + secs(10.0);
+        state.tick(&mut fake, &cfg, t1);
+        state.tick(&mut fake, &cfg, t1 + secs(4.0));
+        assert_eq!(fake.value("a"), 80);
+    }
+
+    #[test]
+    fn repeated_failures_rescan_monitors() {
+        let mut fake = FakeDisplays::new(&[("src", 80), ("a", 20)]);
+        fake.unreadable.insert("a".to_string());
+        let cfg = config(&[("a", 0)]);
+        let mut state = SyncState::new();
+        let t0 = Instant::now();
+
+        for i in 0..MAX_CONSECUTIVE_ERRORS {
+            state.tick(&mut fake, &cfg, t0 + secs(10.0 * i as f32));
+        }
+        assert_eq!(fake.rescans, 1);
+    }
 }

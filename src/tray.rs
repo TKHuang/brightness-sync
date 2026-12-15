@@ -16,7 +16,7 @@ pub enum TrayStatus {
     /// Active sync with brightness value (0-100)
     Active(u8),
     /// Paused with last known brightness (0-100)
-    Paused(u8),
+    Paused(Option<u8>),
     /// Error state (cannot read source brightness)
     Error,
 }
@@ -124,25 +124,9 @@ impl TrayManager {
         }
 
         // Check for tray icon events (only double-click opens settings)
-        match TrayIconEvent::receiver().try_recv() {
-            Ok(event) => {
-                log::debug!("TrayIconEvent received: {:?}", event);
-                match event {
-                    TrayIconEvent::DoubleClick { button, .. } => {
-                        // Only respond to left double-click
-                        if button == tray_icon::MouseButton::Left {
-                            return Some(TrayMsg::DoubleClick);
-                        }
-                    }
-                    // Ignore single clicks - they just select the icon
-                    _ => {}
-                }
-            }
-            Err(e) => {
-                // Empty is normal, Disconnected is an error
-                if !e.is_empty() {
-                    log::error!("TrayIconEvent receiver disconnected!");
-                }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::DoubleClick { button: tray_icon::MouseButton::Left, .. } = event {
+                return Some(TrayMsg::DoubleClick);
             }
         }
 
@@ -166,8 +150,8 @@ impl TrayManager {
             ),
             TrayStatus::Paused(b) => (
                 BG_PAUSED,
-                format!("{}", b),
-                format!("Brightness Sync - Paused ({})", b),
+                b.map_or_else(|| "?".into(), |v| v.to_string()),
+                "Brightness Sync - Paused".into(),
                 true,
             ),
             TrayStatus::Error => (
@@ -310,7 +294,7 @@ fn draw_circle(rgba: &mut [u8], size: u32, color: [u8; 4]) {
 fn draw_text(rgba: &mut [u8], size: u32, text: &str, color: [u8; 4]) {
     let char_width: usize = 5;
     let char_height: usize = 7;
-    let spacing: usize = 1;
+    let spacing = usize::from(text.len() < 3);
 
     // Calculate text dimensions
     let text_len = text.len();

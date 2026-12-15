@@ -1,0 +1,4 @@
+[
+  { "t": 0.10, "type": "tap", "x": 365, "y": 323 },
+  { "t": 0.35, "type": "tap", "key": "Start with Windows" }
+]

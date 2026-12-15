@@ -98,9 +98,9 @@ impl DdcManager {
 
         // VCP returns current and max values, normalize to 0-100
         let brightness = if value.maximum() > 0 {
-            ((value.value() as u32 * 100) / value.maximum() as u32) as u8
+            ((value.value() as u32 * 100) / value.maximum() as u32).min(100) as u8
         } else {
-            value.value() as u8
+            value.value().min(100) as u8
         };
 
         log::trace!("Read brightness {} from {}", brightness, monitor.name);

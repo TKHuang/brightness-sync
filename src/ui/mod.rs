@@ -1,3 +1,3 @@
 mod settings;
 
-pub use settings::SettingsWindow;
+pub use settings::run;

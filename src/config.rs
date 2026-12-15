@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Configuration for a target monitor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetConfig {
     /// Monitor identifier (from DDC enumeration)
     pub monitor_id: String,
@@ -66,7 +66,7 @@ impl TrayTextColor {
 }
 
 /// Main application configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// Source monitor identifier
     pub source_monitor: Option<String>,
@@ -121,8 +121,8 @@ impl Config {
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {:?}", path))?;
 
-        let config: Config = toml::from_str(&content)
-            .with_context(|| "Failed to parse config file")?;
+        let config: Config =
+            toml::from_str(&content).with_context(|| "Failed to parse config file")?;
 
         // Validate and clamp values
         Ok(config.validated())
@@ -138,8 +138,7 @@ impl Config {
                 .with_context(|| format!("Failed to create config directory {:?}", parent))?;
         }
 
-        let content = toml::to_string_pretty(self)
-            .context("Failed to serialize config")?;
+        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
 
         fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {:?}", path))?;
@@ -153,10 +152,16 @@ impl Config {
         // Clamp poll interval to 1-60 seconds
         self.poll_interval_secs = self.poll_interval_secs.clamp(1, 60);
 
+        self.targets
+            .retain(|t| self.source_monitor.as_ref() != Some(&t.monitor_id));
         // Validate target configs
         for target in &mut self.targets {
             target.offset = target.offset.clamp(-100, 100);
-            target.scale = target.scale.clamp(0.1, 2.0);
+            target.scale = if target.scale.is_finite() {
+                target.scale.clamp(0.1, 2.0)
+            } else {
+                1.0
+            };
         }
 
         self
@@ -221,5 +226,18 @@ mod tests {
         assert_eq!(validated.poll_interval_secs, 60);
         assert_eq!(validated.targets[0].offset, 100);
         assert_eq!(validated.targets[0].scale, 2.0);
+    }
+
+    #[test]
+    fn validation_excludes_source_and_repairs_nan_scale() {
+        let mut cfg = Config {
+            source_monitor: Some("main".into()),
+            ..Config::default()
+        };
+        cfg.set_target("main".into(), 0, 1.0);
+        cfg.set_target("other".into(), 0, f32::NAN);
+        let cfg = cfg.validated();
+        assert!(!cfg.is_target("main"));
+        assert_eq!(cfg.get_target("other").unwrap().scale, 1.0);
     }
 }
