@@ -2,6 +2,8 @@
 
 mod config;
 mod ddc;
+#[cfg(windows)]
+mod instance;
 mod sync;
 mod tray;
 mod ui;
@@ -25,7 +27,15 @@ fn main() -> Result<()> {
         .format_timestamp_secs()
         .init();
 
-    if std::env::args().skip(1).any(|arg| arg == SETTINGS_ARG) {
+    let settings = std::env::args_os().skip(1).any(|arg| arg == SETTINGS_ARG);
+    #[cfg(windows)]
+    let Some(_instance) = instance::claim(if settings { "settings" } else { "tray" })?
+    else {
+        log::info!("Brightness Sync is already running");
+        return Ok(());
+    };
+
+    if settings {
         log::info!("Starting settings UI");
         return ui::run();
     }

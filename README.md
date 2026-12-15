@@ -29,17 +29,20 @@ make test     # run tests
 make clean    # remove build artifacts
 ```
 
-Use `cargo build --release --locked` for the Windows release. Keep the lockfile when building. The DX12 backend and gpu-allocator must resolve to the same windows crate version.
+Use `cargo build --release --locked` for a standard Cargo build. Keep the lockfile when building. The DX12 backend and gpu-allocator must resolve to the same windows crate version.
 
-### Forge development build
+### Forge builds
 
 The native Windows backend is experimental. Install [Forge v0.2.1 for Windows x64 MSVC](https://github.com/0xtlt/forge/releases/tag/v0.2.1) on PATH or unpack its archive under `target/forge`. From PowerShell run
 
 ```powershell
 rustup toolchain install 1.100.1 --profile minimal
 .\forge-dev.ps1
+.\forge-dev.ps1 -Release
 .\target\forge-dev\debug\brightness-sync.exe --settings
 ```
+
+GitHub Actions uses the same `-Release` command and checks that a second launch exits before publishing `target/forge-dev/release/brightness-sync.exe`. The tray and settings window each allow one instance per Windows session.
 
 The script uses the Rust toolchain's bundled LLD linker for the application. Forge and Cargo use separate build directories. Omit `--settings` to run the tray and sync engine.
 

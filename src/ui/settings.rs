@@ -360,7 +360,24 @@ fn preferences(s: &Settings, k: &Kit) -> El {
     let mut palette = row().center_y().gap(8.0);
     for &color in TrayTextColor::ALL {
         let [r, g, b, _] = color.rgba();
-        let ink = c(u32::from_be_bytes([0, r, g, b]));
+        let mut badge = el()
+            .size(24.0, 24.0)
+            .radius(7.5)
+            .linear_gradient(0.8, [(0.0, c(0xffe49a)), (1.0, c(0xff7863))])
+            .center();
+        let dark = 0x141524;
+        if color == TrayTextColor::Black {
+            badge = badge.child(label("85", 14.0, dark));
+        } else {
+            let ink = u32::from_be_bytes([0, r, g, b]);
+            badge = badge.child(
+                el().size(21.0, 20.0)
+                    .radius(6.0)
+                    .fill(c(dark))
+                    .center()
+                    .child(label("85", 14.0, ink)),
+            );
+        }
         palette = palette.child(
             el().key(color.display_name())
                 .role("radio")
@@ -368,7 +385,7 @@ fn preferences(s: &Settings, k: &Kit) -> El {
                 .focusable(true)
                 .checked(cfg.tray_text_color == color)
                 .size(32.0, 32.0)
-                .radius(16.0)
+                .radius(10.5)
                 .center()
                 .border(
                     2.0,
@@ -379,13 +396,7 @@ fn preferences(s: &Settings, k: &Kit) -> El {
                     },
                 )
                 .hover(c(LINE))
-                .child(
-                    el().size(24.0, 24.0)
-                        .radius(12.0)
-                        .center()
-                        .fill(c(0x4caf50))
-                        .child(label("85", 11.0, FG).color(ink)),
-                )
+                .child(badge)
                 .on_press(move |s: &mut Settings| s.draft.tray_text_color = color),
         );
     }

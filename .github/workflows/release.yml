@@ -44,15 +44,32 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Build Windows x64
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Install Forge v0.2.1 for Windows x64
+        run: |
+          $url = 'https://github.com/0xtlt/forge/releases/download/v0.2.1/forge-v0.2.1-x86_64-pc-windows-msvc.tar.gz'
+          $archive = Join-Path $env:RUNNER_TEMP 'forge.tar.gz'
+          curl.exe -fsSL --retry 3 $url -o $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '5558951c47c480672b640c3323303649d328c09ca9d4ab81ceba22870834102a') {
+            throw 'Forge archive SHA-256 mismatch'
+          }
+          New-Item -ItemType Directory -Force target/forge | Out-Null
+          tar.exe -xf $archive -C target/forge
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/forge/bin/forge.exe --version
+
+      - name: Build Windows x64 with Forge
+        run: ./forge-dev.ps1 -Release
+
+      - name: Check Forge EXE and duplicate launch
+        run: ./tests/single-instance.ps1 -Exe ./target/forge-dev/release/brightness-sync.exe
 
       - name: Publish EXE and SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $exe = "brightness-sync.exe"
-          Copy-Item target/x86_64-pc-windows-msvc/release/brightness-sync.exe $exe
+          Copy-Item target/forge-dev/release/brightness-sync.exe $exe
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii
           gh release create "$env:RELEASE_TAG" $exe "$exe.sha256" --verify-tag --title "Brightness Sync v$env:VERSION" --notes-from-tag

@@ -2,9 +2,8 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();
-        if std::path::Path::new("assets/icon.ico").is_file() {
-            res.set_icon("assets/icon.ico");
-        }
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        res.set_icon("assets/icon.ico");
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

@@ -1,6 +1,6 @@
 [package]
 name = "brightness-sync"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Monitor brightness synchronization tool using DDC/CI"
 authors = ["TK"]
@@ -12,6 +12,7 @@ ddc-hi = "0.4"
 
 # System tray
 tray-icon = "0.19"
+zeno = "0.3.3"
 
 # Window management (same family as tray-icon)
 tao = "0.30"
@@ -36,7 +37,7 @@ parking_lot = "0.12"
 
 # Windows-specific
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+winapi = { version = "0.3", features = ["winuser", "shellapi", "synchapi", "errhandlingapi", "winerror"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
