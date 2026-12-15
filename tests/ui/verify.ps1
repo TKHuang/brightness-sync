@@ -9,7 +9,9 @@ try {
     & $exe --settings --scene pair --script tests/ui/adjust.json --at 0.8 --scale 1 --snap target/pair.png --tree target/pair.json
     if ($LASTEXITCODE) { throw 'Could not render the adjustment sequence' }
     $tree = Get-Content target/pair.json -Raw -Encoding UTF8
-    foreach ($expected in '+45%', '100% target', 'Unsaved changes') {
+    $version = (Get-Item $exe).VersionInfo.ProductVersion
+    if (!$version) { throw 'Missing EXE version' }
+    foreach ($expected in "v$version", '+45%', '100% target', 'Unsaved changes') {
         if (!$tree.Contains($expected)) { throw "Missing $expected in the rendered tree" }
     }
     if ($tree -notmatch '(?s)"key": "Start with Windows"[^}]*"checked"') {

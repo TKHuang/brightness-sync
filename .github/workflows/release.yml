@@ -51,7 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $exe = "brightness-sync-v$env:VERSION-windows-x64.exe"
+          $exe = "brightness-sync.exe"
           Copy-Item target/x86_64-pc-windows-msvc/release/brightness-sync.exe $exe
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii

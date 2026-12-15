@@ -470,7 +470,8 @@ fn view(s: &Settings, _: &mut Cx<Settings>) -> El {
                                 .child(el().size(11.0, 11.0).radius(6.0).fill(c(BG))),
                         ),
                 )
-                .child(label("Brightness Sync", 23.0, FG)),
+                .child(label("Brightness Sync", 23.0, FG))
+                .child(label(concat!("v", env!("CARGO_PKG_VERSION")), 12.0, MUTED)),
         )
         .child(
             button(if s.scanning { "Scanning…" } else { "Refresh" }, false)
@@ -569,16 +570,20 @@ fn view(s: &Settings, _: &mut Cx<Settings>) -> El {
 }
 /// Update Windows auto-launch setting
 fn update_auto_launch(enable: bool) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let app_path = if cfg!(windows) {
+        format!("\"{exe}\"")
+    } else {
+        exe
+    };
     let auto_launch = auto_launch::AutoLaunchBuilder::new()
         .set_app_name("brightness-sync")
-        .set_app_path(&std::env::current_exe()?.to_string_lossy())
+        .set_app_path(&app_path)
         .build()?;
 
     if enable {
-        if !auto_launch.is_enabled()? {
-            auto_launch.enable()?;
-            log::info!("Auto-launch enabled");
-        }
+        auto_launch.enable()?;
+        log::info!("Auto-launch enabled");
     } else if auto_launch.is_enabled()? {
         auto_launch.disable()?;
         log::info!("Auto-launch disabled");
